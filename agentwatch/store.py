@@ -45,6 +45,8 @@ NOTIFY_BY_EVENT = {
     "Stop": "done",
     "PermissionRequest": "permission",
     "Interrupt": "aborted",
+    "JobDone": "job_done",  # the end of a job on a remote machine
+    "JobFailed": "job_failed",
 }
 
 
@@ -149,6 +151,7 @@ class Session:
     cwd: str = ""
     pid: int = 0  # a Linux pid when `wsl` names the distro the session runs in
     wsl: str = ""
+    remote: str = ""  # the machine it runs on, reached over SSH; then pid is 0
     model: str = ""
     transcript: str = ""
     status: str = "idle"
@@ -190,18 +193,24 @@ class Sessions:
         notifications = []
         for ev in events:
             tool, sid = ev.get("tool", "?"), ev.get("session", "?")
-            self.last_event[tool] = max(
-                self.last_event.get(tool, 0.0), ev.get("ts", 0.0)
-            )
+            if not ev.get("remote"):  # the hooks check is about this machine's hooks
+                self.last_event[tool] = max(
+                    self.last_event.get(tool, 0.0), ev.get("ts", 0.0)
+                )
             key = (tool, sid)
             name = ev.get("event", "")
+            if tool == "job":  # a finished job is a toast, not a session to list
+                job = Session(tool=tool, sid=sid, cwd=ev.get("cwd", ""),
+                              remote=ev.get("remote", ""), since=ev.get("ts", time.time()))
+                notifications.append((ev, job))
+                continue
             sess = self.by_key.get(key)
             if sess is None:
                 # Dated from its first event, not from when the tray read it:
                 # rebuilt from history at startup, it would otherwise look new.
                 sess = Session(tool=tool, sid=sid, since=ev.get("ts", time.time()))
                 self.by_key[key] = sess
-            for attr in ("cwd", "pid", "wsl", "model", "transcript"):
+            for attr in ("cwd", "pid", "wsl", "remote", "model", "transcript"):
                 if ev.get(attr):
                     setattr(sess, attr, ev[attr])
             status = STATUS_BY_EVENT.get(name)

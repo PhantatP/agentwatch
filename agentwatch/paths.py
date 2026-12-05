@@ -16,6 +16,7 @@ USAGE_CACHE = DATA / "usage_cache.json"
 LIMITS_CACHE = DATA / "limits_cache.json"
 TRAY_LOCK = DATA / "tray.pid"
 LOG = DATA / "agentwatch.log"
+REMOTES = DATA / "remotes.json"  # {name: ssh host}, written by install.py --remote
 
 
 def wsl_path(distro: str, linux_path: str) -> str:

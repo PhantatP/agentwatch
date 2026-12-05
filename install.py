@@ -6,6 +6,8 @@ files are backed up before the first change.
 
     python install.py            # install into both CLIs
     python install.py --uninstall
+    python install.py --remote jetson=indy@jetson   # a Linux machine reached over SSH
+    python install.py --remote jetson --uninstall
 """
 import json
 import os
@@ -13,6 +15,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -149,14 +152,14 @@ def codex_group(event: str, command: str = "") -> dict:
     }
 
 
-def install_claude(remove: bool, home: Path = None, command=None) -> str:
+def install_claude(remove: bool, home: Path = None, command=None, events=CLAUDE_EVENTS) -> str:
     """`home` and `command(event)` default to Claude Code on Windows."""
     target = (home or paths.CLAUDE_HOME) / "settings.json"
     settings = load_json(target)
     backup(target)
     hooks = strip_ours(settings.get("hooks") or {})
     if not remove:
-        for event in CLAUDE_EVENTS:
+        for event in events:
             hooks.setdefault(event, []).append(claude_group(event, command(event) if command else ""))
         asked = "PermissionRequest"
         group = claude_group(asked, command(asked) if command else "")
@@ -192,7 +195,7 @@ def drop_stray(stray: Path) -> None:
         pass
 
 
-def install_codex(remove: bool, home: Path = None, command=None) -> str:
+def install_codex(remove: bool, home: Path = None, command=None, events=CODEX_EVENTS) -> str:
     """`home` and `command(event)` default to Codex on Windows."""
     home = home or paths.CODEX_HOME
     # Codex reads ~/.codex/hooks.json. It does NOT read ~/.codex/hooks/hooks.json,
@@ -203,7 +206,7 @@ def install_codex(remove: bool, home: Path = None, command=None) -> str:
     backup(target)
     hooks = strip_ours(config.get("hooks") or {})
     if not remove:
-        for event in CODEX_EVENTS:
+        for event in events:
             hooks.setdefault(event, []).append(codex_group(event, command(event) if command else ""))
     config["hooks"] = hooks
     write_json(target, config)
@@ -272,8 +275,99 @@ def install_wsl(remove: bool) -> list:
     return lines
 
 
+REMOTE_HOOK = ROOT / "agentwatch" / "remote_hook.py"
+
+
+def ssh(host: str, command: str, data: bytes = b"") -> subprocess.CompletedProcess:
+    """Run a command on a remote machine. Never asks for a password: the tray
+    follows the machine in the background, so a key has to work already."""
+    return subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, command],
+        input=data, capture_output=True, timeout=120)
+
+
+def remote_command(tool: str, event: str) -> str:
+    """`|| true`: were the script ever missing, python3 would exit 2, which
+    Claude Code takes as "block" -- refusing every prompt on that machine."""
+    return 'python3 "$HOME/.agentwatch/hook.py" --tool %s --event %s --source %s || true' % (
+        tool, event, MARKER)
+
+
+def remote_write(host: str, target: str, data: bytes) -> bool:
+    """Replace a remote file whole: a dropped connection leaves the old one."""
+    tmp = target + ".agentwatch-tmp"
+    return ssh(host, "cat > %s && mv %s %s" % (tmp, tmp, target), data).returncode == 0
+
+
+def install_remote(spec: str, remove: bool) -> list:
+    """Hooks for Claude Code and Codex on a Linux machine reached over SSH, and
+    the machine added to the remotes the tray follows. `spec` is NAME=HOST;
+    to uninstall, NAME alone will do. Each config is read over SSH, changed
+    here by the same code as a local one, and written back after a backup.
+
+    PostToolUse is added there: the tray cannot read a remote transcript, so
+    nothing else would show that an answered prompt is running again."""
+    name, _, host = spec.partition("=")
+    remotes = load_json(paths.REMOTES)
+    host = host or remotes.get(name, "")
+    if not name or not host:
+        return ["remote -> give it as --remote NAME=USER@HOST"]
+    label = "remote %s " % name
+    if ssh(host, "true").returncode != 0:
+        return [label + "-> skipped (cannot ssh to %s without a password)" % host]
+    lines = []
+    if not remove and not (ssh(host, "mkdir -p ~/.agentwatch").returncode == 0
+                           and remote_write(host, "~/.agentwatch/hook.py", REMOTE_HOOK.read_bytes())):
+        return [label + "-> failed (could not copy the hook script; nothing changed)"]
+    for tool, install, config, events in (
+        ("claude", install_claude, "settings.json", CLAUDE_EVENTS + ["PostToolUse"]),
+        ("codex", install_codex, "hooks.json", CODEX_EVENTS + ["PostToolUse"]),
+    ):
+        target = "~/.%s/%s" % (tool, config)
+        if ssh(host, "test -d ~/." + tool).returncode != 0:
+            lines.append(label + tool + " -> skipped (%s not found)" % tool)
+            continue
+        # Read with care: written back, a failed or garbled read would replace
+        # the whole config with only our hooks.
+        read = ssh(host, "if [ -f %s ]; then cat %s; fi" % (target, target))
+        try:
+            ok = read.returncode == 0 and isinstance(json.loads(read.stdout or b"{}"), dict)
+        except ValueError:
+            ok = False
+        if not ok:
+            lines.append(label + tool + " -> skipped (could not read %s as JSON)" % target)
+            continue
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / config).write_bytes(read.stdout)
+            install(remove, home, lambda event, tool=tool: remote_command(tool, event), events)
+            data = (home / config).read_bytes()
+        stamp = time.strftime("%Y%m%d%H%M%S")
+        ssh(host, "cp %s %s.agentwatch-backup-%s 2>/dev/null; true" % (target, target, stamp))
+        if remote_write(host, target, data):
+            lines.append(label + tool + " -> %s:%s" % (host, target))
+        else:
+            lines.append(label + tool + " -> failed (could not write %s; it is unchanged)" % target)
+    if remove:
+        remotes.pop(name, None)
+    else:
+        remotes[name] = host
+    write_json(paths.REMOTES, remotes)
+    return lines
+
+
 def main(argv) -> int:
     remove = "--uninstall" in argv
+    if "--remote" in argv:
+        at = argv.index("--remote") + 1
+        paths.ensure_data()
+        print(("Removing" if remove else "Installing") + " agentwatch hooks on a remote machine")
+        for line in install_remote(argv[at] if at < len(argv) else "", remove):
+            print("  " + line)
+        print(chr(10) + "Restart the tray to apply: Quit in its panel; the next agent turn starts it.")
+        if not remove:
+            print("For Codex there, run `codex`, type /hooks, and trust the agentwatch hooks.")
+        return 0
     if not HOOK_ENTRY.exists():
         print("cannot find " + str(HOOK_ENTRY))
         return 1

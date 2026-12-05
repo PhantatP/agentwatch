@@ -14,7 +14,7 @@ import time
 from PIL import Image, ImageDraw, ImageFont
 import pystray
 
-from . import health, limits, panel, paths, proc, store, transcript, usage, winui
+from . import health, limits, panel, paths, proc, remote, store, transcript, usage, winui
 
 POLL_SECONDS = 1.0
 USAGE_SECONDS = 20.0
@@ -182,6 +182,8 @@ TOAST = {
     "aborted": ("%s stopped", "You cut the turn short in %s."),
     "remind_done": ("%s is still waiting on you", "It finished in %s a few minutes ago."),
     "remind_permission": ("%s still needs your go-ahead", "A permission prompt in %s is unanswered."),
+    "job_done": ("%s done", "A job finished in %s."),
+    "job_failed": ("%s failed", "A job failed in %s."),
 }
 
 
@@ -243,6 +245,7 @@ class Tray:
         self.stopping = threading.Event()
         self.panel = panel.Panel(self)
         self.view = []  # the sessions as the panel lists them; see session_view
+        self.followers = []  # one per remote machine; see remote.py
         try:
             # The sender's icon in toasts and in Settings: the tray's own glyph.
             paths.ensure_data()
@@ -296,7 +299,7 @@ class Tray:
             rows.append({
                 "sess": sess,
                 "tool": sess.tool,
-                "where": "WSL " + sess.wsl if sess.wsl else "",  # blank: Windows
+                "where": "WSL " + sess.wsl if sess.wsl else sess.remote,  # blank: Windows
                 "project": project_of(sess),
                 "state": sess.state,
                 "label": LABEL.get(sess.state, sess.state),
@@ -410,6 +413,8 @@ class Tray:
 
     def quit(self):
         self.stopping.set()
+        for follower in self.followers:
+            follower.stop()
         self.panel.stop()
         try:
             paths.TRAY_LOCK.unlink()
@@ -449,6 +454,8 @@ class Tray:
 
     def deliver(self, kind: str, sess: store.Session, message: str = ""):
         project = os.path.basename((sess.cwd or "").rstrip("\\/")) or "your session"
+        if sess.remote:
+            project += " on " + sess.remote
         title, body = TOAST[kind]
         # The CLI's own message is already a sentence; it just never says where.
         body = "%s — in %s" % (message.rstrip(". "), project) if message else body % project
@@ -536,6 +543,7 @@ class Tray:
         # Off the loop, so sessions show at once; the menu meanwhile shows the
         # limits cached from the last run rather than "loading…".
         self.refresh_in_background()
+        self.followers = remote.follow_all(self.stopping, self._log)
         self.panel.start()
         last_usage = time.time()
         while not self.stopping.is_set():
