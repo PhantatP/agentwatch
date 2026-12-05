@@ -42,6 +42,38 @@ def test_permission_is_not_held(events, quiet_tray):
     assert quiet_tray.said == ["PermissionRequest"]
 
 
+def _ask(events):
+    """A question, as Claude Code records it: the tool call lands in the
+    transcript a few seconds before its PreToolUse hook fires."""
+    question = stamped(tool_use("AskUserQuestion"), time.time() - 6)
+    write_rows(events.transcript, PROMPT, question)
+    events("PermissionRequest")
+    return question
+
+
+def test_question_announced_once_though_notification_follows(events, quiet_tray):
+    """Claude's own Notification for the same question arrives ~6s after the
+    PreToolUse hook; it must not announce the wait a second time."""
+    _ask(events)
+    quiet_tray.tick()
+    events("Notification", message="Claude needs your permission to use AskUserQuestion")
+    quiet_tray.tick()
+    assert quiet_tray.said == ["PermissionRequest"]
+    assert quiet_tray.sessions.active()[0].status == "waiting"
+
+
+def test_question_that_never_waits_clears(events, quiet_tray):
+    """PreToolUse fires even when no one is asked (e.g. a headless run): once
+    the tool's result lands, the session is working again."""
+    question = _ask(events)
+    quiet_tray.tick()
+    assert quiet_tray.sessions.active()[0].status == "waiting"
+    result = {"type": "user", "message": {"content": [{"type": "tool_result", "content": "x"}]}}
+    write_rows(events.transcript, PROMPT, question, stamped(result, time.time() + 1))
+    quiet_tray.tick()
+    assert quiet_tray.sessions.active()[0].status == "running"
+
+
 def _announce_with(monkeypatch, events, foreground):
     t = tray.Tray()
     shown, flashed = [], []

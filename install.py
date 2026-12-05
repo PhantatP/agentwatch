@@ -27,6 +27,10 @@ MARKER = "agentwatch"
 # no distinct error event, so Stop covers both success and failure endings.
 CLAUDE_EVENTS = ["SessionStart", "UserPromptSubmit", "Notification", "Stop", "SessionEnd"]
 
+# The VS Code extension can show these without firing Notification (issue #1).
+# PreToolUse fires in every host, so report them as a permission request.
+CLAUDE_QUESTIONS = "AskUserQuestion|ExitPlanMode"
+
 # Codex adds PermissionRequest and Interrupt, which are sharper than Claude's.
 CODEX_EVENTS = [
     "SessionStart",
@@ -154,6 +158,9 @@ def install_claude(remove: bool, home: Path = None, command=None) -> str:
     if not remove:
         for event in CLAUDE_EVENTS:
             hooks.setdefault(event, []).append(claude_group(event, command(event) if command else ""))
+        asked = "PermissionRequest"
+        group = claude_group(asked, command(asked) if command else "")
+        hooks.setdefault("PreToolUse", []).append(dict(group, matcher=CLAUDE_QUESTIONS))
     if hooks:
         settings["hooks"] = hooks
     else:
